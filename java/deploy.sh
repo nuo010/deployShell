@@ -114,7 +114,8 @@ ReservedDockerImagesNum=5
 SENDMAIL=false
 #################################################################
 # 项目名字 默认空会获取同级目录的jar包名
-# 项目所在路径
+# JAR 文件路径，留空时自动选择脚本目录下唯一的 .jar 普通文件
+# Docker 部署的 JAR 需位于脚本目录内，可填写相对路径或绝对路径
 # 项目绝对路径
 SERVICE_NAME=""
 SERVICE_PATH=""
@@ -148,13 +149,29 @@ fi
 if [ ${#JAVA_PATH} == 0 ]; then
   JAVA_PATH="java"
 fi
-if [ ${#SERVICE_PATH} == 0 ]; then
-  SERVICE_PATH=$(ls "$bootpath" | grep ".jar")
+if [ -z "$SERVICE_PATH" ]; then
+  SERVICE_PATH=$(
+    shopt -s nullglob dotglob
+    jars=()
+    for jar in "$bootpath"/*.jar; do
+      if [ -f "$jar" ] && [ ! -L "$jar" ]; then
+        jars+=("${jar##*/}")
+      fi
+    done
+    if [ "${#jars[@]}" -eq 1 ]; then
+      printf '%s' "${jars[0]}"
+    fi
+  )
 fi
 if [ ${#SERVICE_NAME} == 0 ]; then
-  SERVICE_NAME=${SERVICE_PATH%*.jar}
+  SERVICE_NAME=${SERVICE_PATH##*/}
+  SERVICE_NAME=${SERVICE_NAME%.jar}
 fi
-SERVER_ALL_PATH="${bootpath}/${SERVICE_PATH}"
+case "$SERVICE_PATH" in
+  /*) SERVER_ALL_PATH="$SERVICE_PATH" ;;
+  '') SERVER_ALL_PATH="" ;;
+  *) SERVER_ALL_PATH="$bootpath/$SERVICE_PATH" ;;
+esac
 
 # 颜色定义
 RED='\e[1;31m'
@@ -187,11 +204,14 @@ getFileName() {
 
 # touch Dockerfile
 createDockerfile() {
-  #  --Dspring.config.location=/config/*
+  local jar_source=${SERVER_ALL_PATH#"$bootpath/"}
+  jar_source=${jar_source//\\/\\\\}
+  jar_source=${jar_source//\"/\\\"}
+  local jar_filename=${jar_source##*/}
   cat >./Dockerfile <<EOF
 FROM $JDK_NAME:$JDK_VERSION
 #ADD ./ /code
-ADD ${SERVICE_PATH} /code/${SERVICE_PATH}
+COPY ["$jar_source", "/code/$jar_filename"]
 ADD ./config /code/config
 # 用来备份配置文件
 ADD ./config /code/config_back
@@ -209,8 +229,7 @@ ENV TZ=Asia/Shanghai
 # 如果是大项目修改xms和xmx的值,越大越好,设置jdk编码为utf8解决打印中文,或者拉取nacos配置文件的时候出现乱码问题
 # 国产机器上加xms配置有可能会造成服务启动失败
 # 添加内存oom 程序异常退出,并且生成堆转储文件,方便分析问题
-ENTRYPOINT ["java","-server","-Xms1g","-Xmx1g","-XX:+ExitOnOutOfMemoryError","-XX:+HeapDumpOnOutOfMemoryError","-XX:HeapDumpPath=config/dumps/","-Dfile.encoding=UTF-8","-Duser.timezone=GMT+08","-jar","$SERVICE_NAME.jar","--Dspring.config.location=config/*"]
-# ENTRYPOINT ["java","-Dfile.encoding=UTF-8","-Duser.timezone=GMT+08","-jar","$SERVICE_NAME.jar","--Dspring.config.location=config/*"]
+ENTRYPOINT ["java","-server","-Xms1g","-Xmx1g","-XX:+ExitOnOutOfMemoryError","-XX:+HeapDumpOnOutOfMemoryError","-XX:HeapDumpPath=config/dumps/","-Dfile.encoding=UTF-8","-Duser.timezone=GMT+08","-jar","$jar_filename","--Dspring.config.location=config/*"]
 EOF
 }
 
@@ -236,6 +255,9 @@ createConfLogs() {
   fi
 
   #如果文件不存在，则创建文件
+  if [ "$1" = jar ]; then
+    return 0
+  fi
   if [ ! -f "$bootpath/Dockerfile" ]; then
     echo -e "${GREEN}创建DockerFile文件成功!${RES}"
     createDockerfile || return 1
@@ -244,13 +266,28 @@ createConfLogs() {
     createDockerIgnore
   fi
 }
-init() {
-  createConfLogs || return 1
-  jarNum=$(ls -l | grep ".jar" | wc -l)
-  if [ $jarNum -ne 1 ]; then
-    echo -e "${RED} "$bootpath 文件夹下jar包数量不等于1,退出脚本!"${RES}"
+validateJar() {
+  if [ -z "$SERVER_ALL_PATH" ]; then
+    echo "未找到唯一的 .jar 文件，请在 $bootpath 放置一个 JAR 或设置 SERVICE_PATH。" >&2
     return 1
   fi
+  if [ ! -f "$SERVER_ALL_PATH" ] || [ ! -r "$SERVER_ALL_PATH" ]; then
+    echo "JAR 文件不存在或不可读: $SERVER_ALL_PATH" >&2
+    return 1
+  fi
+}
+
+init() {
+  validateJar || return 1
+  if [ "$1" != jar ]; then
+    local jar_path
+    jar_path=$(readlink -f "$SERVER_ALL_PATH") || return 1
+    if [[ "$SERVER_ALL_PATH" != "$bootpath/"* || "$jar_path" != "$bootpath/"* ]]; then
+      echo "Docker 部署的 JAR 必须位于构建目录内: $bootpath" >&2
+      return 1
+    fi
+  fi
+  createConfLogs "$1"
 }
 
 # 删除docker同服务的镜像
@@ -441,7 +478,7 @@ sendMail() {
 var() {
   echo IP "$IP"
   echo 服务名称 "$SERVICE_NAME"
-  echo 服务文件 "${bootpath}/${SERVICE_PATH}"
+  echo 服务文件 "$SERVER_ALL_PATH"
   echo 实例数量 $INSTANCES
   #  echo docker容器端口 $OPEN_PORT
   #  echo docker主机端口 $HOST_PORT
@@ -563,6 +600,7 @@ runjar() {
 }
 # 部署方式为后台运行jar时使用此方法
 backjar() {
+  validateJar || return 1
   echo "************** 开始备份jar ****************"
   mkdir -p "$backpath" || return 1
   local backup
@@ -606,9 +644,9 @@ functionItems() {
   echo -e "$BLUE = 3. 删除该服务的全部实例容器 $SERVICE_NAME ($INSTANCES) $RES"
   echo -e "$YELLOW = 4. 查看日志 $SERVICE_NAME ($INSTANCES) $RES"
   echo -e "$YELLOW = 5. 创建配置文件和目录（已有文件不覆盖） $RES"
-  echo -e "$GREEN = 6. 后台运行 JAR ${bootpath}/${SERVICE_PATH} $RES"
+  echo -e "$GREEN = 6. 后台运行 JAR $SERVER_ALL_PATH $RES"
   echo -e "$BLUE = 7. 备份 JAR 到 back 目录 $RES"
-  echo -e "$RED = 8. 结束后台运行的 JAR 进程 ${bootpath}/${SERVICE_PATH} $RES"
+  echo -e "$RED = 8. 结束后台运行的 JAR 进程 $SERVER_ALL_PATH $RES"
 
   echo
 }
@@ -624,7 +662,7 @@ upgrade() {
   deleteServerNameAllImage
 }
 runjars() {
-  init || return 1
+  init jar || return 1
   backjar || { echo "备份失败，保留原进程" >&2; return 1; }
   isPid || { echo "无法安全结束进程，停止部署" >&2; return 1; }
   runjar || return 1
@@ -654,7 +692,7 @@ main() {
     dockerLogs
     ;;
   5)
-    createConfLogs
+    init
     ;;
   6)
     runjars

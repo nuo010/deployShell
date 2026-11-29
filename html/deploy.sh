@@ -114,7 +114,7 @@ EOF
 }
 
 createNginxConfig() {
-  cat >$bootpath/nginx.conf <<EOF
+  cat >"$configpath" <<EOF
 
 #Author LiGuangLong
 # 这里经常出现没有权限的情况建议使用root
@@ -237,36 +237,70 @@ createDockerIgnore() {
 back
 EOF
 }
+chooseNginxPort() {
+  local default_port=$NGINX_PORT selected_port port listeners
+  local port_tool
+  if command -v ss >/dev/null 2>&1; then
+    port_tool=ss
+  elif command -v netstat >/dev/null 2>&1; then
+    port_tool=netstat
+  else
+    echo "找不到 ss 或 netstat，无法检查 Nginx 端口是否可用。" >&2
+    return 1
+  fi
+
+  while true; do
+    printf '请输入 Nginx 监听端口（默认 %s）: ' "$default_port"
+    read -r selected_port || { echo "未读取到 Nginx 监听端口，初始化已取消。" >&2; return 1; }
+    selected_port=${selected_port:-$default_port}
+    if [[ ! "$selected_port" =~ ^[0-9]{1,5}$ ]]; then
+      echo "请输入 1–65535 之间的整数端口。" >&2
+      continue
+    fi
+    port=$((10#$selected_port))
+    if ((port < 1 || port > 65535)); then
+      echo "请输入 1–65535 之间的整数端口。" >&2
+      continue
+    fi
+
+    if [ "$port_tool" = ss ]; then
+      listeners=$(ss -H -ltn "sport = :$port") || { echo "检查 TCP 端口失败。" >&2; return 1; }
+    else
+      listeners=$(netstat -an) || { echo "检查 TCP 端口失败。" >&2; return 1; }
+      listeners=$(awk -v port="$port" '$1 ~ /^tcp/ && $NF == "LISTEN" && $4 ~ ("[:.]" port "$")' <<< "$listeners") || return 1
+    fi
+    if [ -n "$listeners" ]; then
+      echo "TCP 端口 $port 已被占用，请重新输入。" >&2
+      continue
+    fi
+    NGINX_PORT=$port
+    return 0
+  done
+}
+
 createConfLogs() {
   echo -e "${GREEN}初始化配置文件!${RES}"
   #如果文件夹不存在，则创建文件夹
-  if [ ! -f "$bootpath/nginx.conf" ]; then
-    echo -n "请输入Nginx监听端口(默认 13001): "
-    read NGINX_PORT
-    # 检查userInput是否为空或只包含空格
-    if [ -z "$NGINX_PORT" ]; then
-        NGINX_PORT=13001
-        echo "输入值为空,默认使用 13001 端口"
-    else
-        echo "Nginx监听端口是: $NGINX_PORT"
-    fi
-    createNginxConfig
+  if [ ! -f "$configpath" ]; then
+    chooseNginxPort || return 1
+    createNginxConfig || return 1
     echo -e "${GREEN} 创建nginx配置文件成功, 监听端口 $NGINX_PORT !${RES}"
   fi
   if [ ! -d "$bootpath/back" ]; then
-    mkdir back
+    mkdir back || return 1
     echo -e "${GREEN} 创建back文件夹成功!${RES}"
   fi
   if [ ! -f "$bootpath/Dockerfile" ]; then
+    createDockerfile || return 1
     echo -e "${GREEN} 创建DockerFile文件成功!${RES}"
-    createDockerfile
   fi
   if [ ! -d "$bootpath/dist" ]; then
+    mkdir dist || return 1
     echo -e "${GREEN} 创建dist文件夹成功!${RES}"
-    mkdir dist
   fi
   if [ ! -f "$bootpath/.dockerignore" ]; then
-    createDockerIgnore
+    createDockerIgnore || return 1
+    echo -e "${GREEN} 创建.dockerignore文件成功!${RES}"
   fi
 }
 init() {
@@ -288,7 +322,7 @@ creatNameFile(){
     # 构造文件的完整路径
     filepath="$bootpath/$filename"
     # touch $bootpath/init_html
-    touch $filepath
+    touch "$filepath" || return 1
     echo -e "${GREEN} 创建名称文件成功!${RES}"
     echo -e "名称文件: ${filepath}"
     # echo -e "${RED} 第一次创建请修改init_html文件名,该文件对应创建的docker容器名称!!!!!!!!!!!!!!!!${RES}"
@@ -585,7 +619,7 @@ main() {
     dockerLogs
     ;;
   5)
-    createConfLogs
+    createConfLogs || return 1
     if [ -z "$SERVICE_NAME" ]; then
       creatNameFile
     fi
