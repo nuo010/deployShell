@@ -13,10 +13,6 @@ BINARY_NAME=""
 SERVICE_NAME=""
 
 
-
-# 实例数量（单实例设为 1）
-INSTANCES=1
-
 # 镜像和二进制备份保留数量
 ReservedImagesNum=5
 ReservedBinNum=10
@@ -97,7 +93,7 @@ backupBinary() {
 }
 
 deployDocker() {
-  echo -e "${YELLOW}开始部署 $SERVICE_NAME (实例数: $INSTANCES)${RES}"
+  echo -e "${YELLOW}开始部署 $SERVICE_NAME${RES}"
 
   createConfigFiles || return 1
   backupBinary || { echo "备份失败，停止部署" >&2; return 1; }
@@ -107,22 +103,20 @@ deployDocker() {
   docker build -t "$SERVICE_NAME:$DATEVERSION" "$bootpath" || { echo "镜像构建失败"; return 1; }
 
   # 构建成功后才允许删除旧容器。
-  removeAllContainers || return 1
+  rmContainer || return 1
 
   # 启动新容器（host 网络模式）
-  for ((i=0; i<INSTANCES; i++)); do
-    name="${SERVICE_NAME}-$i"
-    echo "启动容器: $name"
-    docker run -d \
-      --name "$name" \
-      --network host \
-      -v "$configpath:/app/config" \
-      -v "$logspath:/app/logs" \
-      --restart=unless-stopped \
-      --log-opt max-size=100m --log-opt max-file=5 \
-      "$SERVICE_NAME:$DATEVERSION" || { echo "容器启动失败: $name" >&2; return 1; }
-    [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || return 1
-  done
+  local name="${SERVICE_NAME}-deploy"
+  echo "启动容器: $name"
+  docker run -d \
+    --name "$name" \
+    --network host \
+    -v "$configpath:/app/config" \
+    -v "$logspath:/app/logs" \
+    --restart=unless-stopped \
+    --log-opt max-size=100m --log-opt max-file=5 \
+    "$SERVICE_NAME:$DATEVERSION" || { echo "容器启动失败: $name" >&2; return 1; }
+  [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || return 1
 
   # 清理旧镜像（保留最新 N 个）
   echo "清理旧镜像（保留 $ReservedImagesNum 个）"
@@ -136,39 +130,32 @@ showMenu() {
   echo -e "${GREEN}= 0. 部署（构建+启动容器）${RES}"
   echo -e "${GREEN}= 1. 重启容器${RES}"
   echo -e "${RED}= 2. 停止容器（不删除）${RES}"
-  echo -e "${RED}= 3. 删除该服务的全部实例容器${RES}"
-  echo -e "${YELLOW}= 4. 查看日志（实例0）${RES}"
+  echo -e "${RED}= 3. 删除容器${RES}"
+  echo -e "${YELLOW}= 4. 查看日志${RES}"
   echo -e "${YELLOW}= 5. 创建配置文件和目录（已有文件不覆盖）${RES}"
   echo
 }
 
-restartAllContainers() {
-  for ((i=0; i<INSTANCES; i++)); do
-    name="${SERVICE_NAME}-$i"
-    echo "重启容器: $name"
-    docker restart "$name" || { echo "重启失败: $name；后续实例未执行" >&2; return 1; }
-  done
+restartContainer() {
+  local name="${SERVICE_NAME}-deploy"
+  echo "重启容器: $name"
+  docker restart "$name"
 }
 
-stopAllContainers() {
-  for ((i=0; i<INSTANCES; i++)); do
-    name="${SERVICE_NAME}-$i"
-    echo "停止容器: $name"
-    docker stop "$name" || { echo "停止失败: $name；后续实例未执行" >&2; return 1; }
-  done
+stopContainer() {
+  local name="${SERVICE_NAME}-deploy"
+  echo "停止容器: $name"
+  docker stop "$name"
 }
 
-removeAllContainers() {
-  local names name suffix
-  names=$(docker container ls -a --format '{{.Names}}') || return
-  while IFS= read -r name; do
-    [[ "$name" == "$SERVICE_NAME-"* ]] || continue
-    suffix=${name#"$SERVICE_NAME-"}
-    [[ "$suffix" =~ ^[0-9]+$ ]] || continue
+rmContainer() {
+  local name="${SERVICE_NAME}-deploy" names
+  [ -n "$SERVICE_NAME" ] || { echo "未设置服务名称" >&2; return 1; }
+  names=$(docker container ls -a --format '{{.Names}}') || return 1
+  if grep -Fxq -- "$name" <<< "$names"; then
     echo "删除容器: $name"
-    docker container rm -f "$name" || return
-  done <<< "$names"
-  return 0
+    docker container rm -f "$name" || return 1
+  fi
 }
 
 createConfigFiles() {
@@ -182,12 +169,7 @@ createConfigFiles() {
 }
 
 viewLogs() {
-  name="${SERVICE_NAME}-0"
-  if docker ps -a --format '{{.Names}}' | grep -q "^$name$"; then
-    docker logs --tail=100 -f "$name"
-  else
-    echo "容器 $name 不存在"
-  fi
+  docker logs --tail=100 -f "${SERVICE_NAME}-deploy"
 }
 
 #################################################################
@@ -201,9 +183,9 @@ else
     read -p "请选择操作: " choice
     case $choice in
       0) deployDocker ;;
-      1) restartAllContainers ;;
-      2) stopAllContainers ;;
-      3) removeAllContainers ;;
+      1) restartContainer ;;
+      2) stopContainer ;;
+      3) rmContainer ;;
       4) viewLogs ;;
       5) createConfigFiles ;;
       *) echo "退出"; break ;;

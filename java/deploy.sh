@@ -13,7 +13,6 @@
 # jar 启动的时候不要有重名的jar名称 要不kill错误
 # docker 方式启动的时候jar包name 不要有大写或者奇葩名字要不然报错
 # 自定义简介说明
-# 如果不使用端口映射，多实例项目启动的时候要用随机端口启动
 # jar包名称一定要唯一,最好带上项目名,否者一台电脑多个项目同一个容器有可能重名
 # 如果项目正在运行,一定不要随便替换config下的项目配置文件......切记,如果要替换和修改,一定要提前备份
 INSTRUCTIONS="脚本说明"
@@ -33,7 +32,6 @@ version=v3.6
 # 取消docker内存限制
 # 3.1
 # 优化docker容器删除逻辑,优化备份jar查找jar数量命令
-# 有个bug,利用jpom多实例启动4个实例的情况下,amdimboot中只能监听到3个不知道为什么,需要在脚本中重启下容器就好了,不知道为什么
 # 更新记录:
 # 2.9
 # 删除命令1模式下重启容器后,查看容器列表的的逻辑
@@ -46,7 +44,6 @@ version=v3.6
 # 删除无用提示
 # 增加jar包备份数量
 # 2.0
-# 多实例启动时删除logs文件夹
 # 修改命令位置
 # 根据文件名称检测进程pid时,如果有多个不在直接获取第一个,如果有多个直接退出
 # 1.9
@@ -88,9 +85,6 @@ JAVA_PATH=""
 # logs文件名字没法统一,该功能废弃
 LOG_FILENAME=""
 #======================================
-# 默认实例
-# 多实例要在项目中使用随机端口启动
-INSTANCES=1
 # 手动启动还是自动启动 (默认手动启动 false) docker 方式
 ################################################
 ################################################
@@ -180,14 +174,6 @@ YELLOW='\033[1;33m'
 BLUE='\E[1;34m'
 PINK='\E[1;35m'
 RES='\033[0m'
-
-# docker 多实例的情况下删除 日志
-rmPortLogs() {
-  if [ $INSTANCES -gt 1 ]; then
-    echo "多实例,$INSTANCES 删除logs文件!,$logspath/*"
-    rm -rf $logspath/*
-  fi
-}
 
 # get all filename in specified path
 getFileName() {
@@ -314,20 +300,6 @@ deleteServerNameAllImage() {
   done <<< "$tags"
   return "$status"
 }
-# delete old containers
-deleteOldContainer() {
-  OLD_INSTANCES=$(docker container ps -a | grep -i $SERVICE_NAME | wc -l)
-  for ((i = 0; i < $OLD_INSTANCES; i++)); do
-    docker container stop $SERVICE_NAME-$i >>/dev/null 2>&1
-    docker container rm -f $SERVICE_NAME-$i >>/dev/null 2>&1
-  done
-  # rm -rf $bootpath/logs;
-  if docker container ps -a | grep -i $SERVICE_NAME; then
-    echo -e $RED hase $OLD_INSTANCES instances. $RES
-  fi
-  #  docker container ps
-}
-
 # 打包docker镜像
 # 已当前运行脚本的时间为版本号
 buildImage() {
@@ -336,108 +308,38 @@ buildImage() {
 }
 
 # 运行镜像
-# 默认单实例 运行1个
 runImage() {
+  local name="${SERVICE_NAME}-deploy"
   rmContainer || return 1
-  rmPortLogs || return 1
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    #    echo "创建容器是:$name:$IP:$port:$OPEN_PORT"
-    echo -e "${GREEN}启动容器: $name $RES"
-    # 只挂载logs日志文件配置文件不挂载
-    docker run \
+  echo -e "${GREEN}启动容器: $name $RES"
+  docker run \
       --name "$name" \
       --network host \
       -v "$configpath":/code/config \
       -v "$logspath":/code/"$LOG_PATH" \
       --restart=unless-stopped \
       --log-opt max-size=100m --log-opt max-file=10 \
-      -d "$SERVICE_NAME":"$DATEVERSION" || return 1
-    [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || return 1
-    # -m 2G --memory-reservation 1.5G \ 取消内存限制
-    # --privileged=true \ 默认是普通用户 使用root权限
-    # -m 300M --memory-reservation 200M \ 要配合jvm同时进行限制,docker 不要限制太低,容易崩,重启....
-    # --log-opt max-size=100m --log-opt max-file=10 \ 单log文件最大100m,最多保存10个,docker低版本有问题,一定要限制,要不然磁盘占用太大,docker版本如果低的话可能会不支持此命令
-    #--restart=on-failure:10 \
-    CONTAINERID_NEW=$(docker container ps -a | grep "${name}" | awk '{print $NF}')
-    echo -e 已创建容器: $PINK"$CONTAINERID_NEW"$RES
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  #  docker container ps
-}
-startContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-
-    docker container start "$name" || { echo "启动失败: $name；后续实例未执行" >&2; return 1; }
-    #    echo start container is $name:$port:$OPEN_PORT
-    echo 启动容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
+      -d "$SERVICE_NAME:$DATEVERSION" || return 1
+  [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || return 1
 }
 restartContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-
-    docker container restart "$name" || { echo "重启失败: $name；后续实例未执行" >&2; return 1; }
-    #    echo restart container is $name:$port:$OPEN_PORT
-    echo 重启容器 $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
+  docker container restart "${SERVICE_NAME}-deploy"
 }
 stopContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container stop "$name" || { echo "停止失败: $name；后续实例未执行" >&2; return 1; }
-    #    echo stop container is $name:$port:$OPEN_PORT
-    echo 停止容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
+  docker container stop "${SERVICE_NAME}-deploy"
 }
 rmContainer() {
-  local names name suffix
-  names=$(docker container ls -a --format '{{.Names}}') || return
-  while IFS= read -r name; do
-    [[ "$name" == "$SERVICE_NAME-"* ]] || continue
-    suffix=${name#"$SERVICE_NAME-"}
-    [[ "$suffix" =~ ^[0-9]+$ ]] || continue
+  local name="${SERVICE_NAME}-deploy" names
+  [ -n "$SERVICE_NAME" ] || { echo "未设置服务名称" >&2; return 1; }
+  names=$(docker container ls -a --format '{{.Names}}') || return 1
+  if grep -Fxq -- "$name" <<< "$names"; then
     echo "删除容器: $name"
-    docker container rm -f "$name" || return
-  done <<< "$names"
-  return 0
-}
-viewContainerLog() {
-  if [ $INSTANCES -eq 1 ]; then
-    showLog $SERVICE_NAME-0
-  else
-    # 存在多个容器时进行选择查看
-    echo -e $GREEN show logs for containers: $RES
-    docker ps -a | grep ${SERVICE_NAME} | awk '{print $1, $2, $(NF-1), $NF}'
-    read -p '请输入容器id或name:' input
-    showLog $input
+    docker container rm -f "$name" || return 1
   fi
 }
 showJarAllLog() {
   echo "${bootpath}"/logs/${LOG_FILENAME}
   tail -n 100 "${bootpath}"/logs/${LOG_FILENAME}
-}
-showLog() {
-  docker container logs --tail=300 "$1"
 }
 
 current() {
@@ -445,27 +347,11 @@ current() {
   echo -e "${PINK}当前时间:$(date +'%Y-%m-%d %T')${RES}"
   echo
 }
-dockerRestart() {
-  echo " 重启$SERVICE_NAME容器"
-  docker restart "$SERVICE_NAME"-0 || return 1
-  echo -e "$RED 重启$SERVICE_NAME-0容器 成功!!!$RES"
-}
 
 dockerLogs() {
-  if [ $INSTANCES -eq 1 ]; then
-    dockerLogsF $SERVICE_NAME-0
-  else
-    # 存在多个容器时进行选择查看
-    echo -e $GREEN show logs for containers: $RES
-    docker ps -a | grep ${SERVICE_NAME} | awk '{print $1, $2, $(NF-1), $NF}'
-    read -p '请输入容器id或name:' input
-    dockerLogsF $input
-  fi
-}
-dockerLogsF() {
-  echo "查看$1容器日志"
-  # docker logs "$1" -f
-  docker logs -f -t --tail=500 "$1"
+  local name="${SERVICE_NAME}-deploy"
+  echo "查看 $name 容器日志"
+  docker logs -f -t --tail=500 "$name"
 }
 sendMail() {
   # 有的服务器可能因为库的原因发送不了邮件
@@ -479,7 +365,6 @@ var() {
   echo IP "$IP"
   echo 服务名称 "$SERVICE_NAME"
   echo 服务文件 "$SERVER_ALL_PATH"
-  echo 实例数量 $INSTANCES
   #  echo docker容器端口 $OPEN_PORT
   #  echo docker主机端口 $HOST_PORT
   echo -e docker网络映射规则 $GREEN --network host $RES
@@ -510,8 +395,6 @@ setEnvironmentVariable() {
     OPEN_PORT=$ARRT_VALUE
   elif [ "$ARRT_NAME" == 'ip' ]; then
     IP=$ARRT_VALUE
-  elif [ $ARRT_NAME == 'i' ]; then
-    INSTANCES=$ARRT_VALUE
   else
     echo
     echo -e $RED $ARRT no matches found. $RES
@@ -638,11 +521,11 @@ functionItems() {
   echo
   echo
   echo
-  echo -e "$GREEN = 0. 部署 $SERVICE_NAME ($INSTANCES)容器 $RES"
-  echo -e "$BLUE = 1. 重启 $SERVICE_NAME ($INSTANCES)容器 $RES"
-  echo -e "$RED = 2. 停止容器（不删除） $SERVICE_NAME ($INSTANCES) $RES"
-  echo -e "$BLUE = 3. 删除该服务的全部实例容器 $SERVICE_NAME ($INSTANCES) $RES"
-  echo -e "$YELLOW = 4. 查看日志 $SERVICE_NAME ($INSTANCES) $RES"
+  echo -e "$GREEN = 0. 部署容器${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$BLUE = 1. 重启容器${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$RED = 2. 停止容器（不删除）${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$BLUE = 3. 删除容器${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$YELLOW = 4. 查看日志${SERVICE_NAME:+ $SERVICE_NAME} $RES"
   echo -e "$YELLOW = 5. 创建配置文件和目录（已有文件不覆盖） $RES"
   echo -e "$GREEN = 6. 后台运行 JAR $SERVER_ALL_PATH $RES"
   echo -e "$BLUE = 7. 备份 JAR 到 back 目录 $RES"
@@ -675,6 +558,11 @@ main() {
   read -p '输入功能编号: (任意键退出)' input
   echo "输入编号:$input"
   echo ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>开始执行!!!"
+  case $input in
+  1|2|3|4)
+    [ -n "$SERVICE_NAME" ] || { echo "未设置服务名称" >&2; return 1; }
+    ;;
+  esac
   case $input in
   0)
     upgrade

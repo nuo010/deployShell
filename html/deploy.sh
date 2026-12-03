@@ -53,7 +53,6 @@ AUTOMATIC=false
 ReservedJarNum=10
 # docker镜像保留数量
 ReservedDockerImagesNum=3
-INSTANCES=1
 #################################################################
 # 是否进行邮件通知
 SENDMAIL=false
@@ -343,104 +342,43 @@ deleteServerNameAllImage() {
   done <<< "$tags"
   return "$status"
 }
-deleteOldContainer() {
-  OLD_INSTANCES=$(docker container ps -a | grep -i $SERVICE_NAME | wc -l)
-  for ((i = 0; i < $OLD_INSTANCES; i++)); do
-    docker container stop $SERVICE_NAME-$i >>/dev/null 2>&1
-    docker container rm -f $SERVICE_NAME-$i >>/dev/null 2>&1
-  done
-  # rm -rf $bootpath/logs;
-  if docker container ps -a | grep -i $SERVICE_NAME; then
-    echo -e $RED hase $OLD_INSTANCES instances. $RES
-  fi
-  #  docker container ps
-}
 
 buildImage() {
   docker build -t "$SERVICE_NAME:$DATEVERSION" "$bootpath" || return 1
 }
 
 runImage() {
+  local name="${SERVICE_NAME}-deploy"
   rmContainer || return 1
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    #    echo "创建容器是:$name:$IP:$port:$OPEN_PORT"
-    echo -e "${GREEN}启动容器: $name $RES"
-    # 只挂载logs日志文件配置文件不挂载
-    docker run \
+  echo -e "${GREEN}启动容器: $name $RES"
+  docker run \
       --name "$name" \
       --network host \
       -v "$configpath":/etc/nginx/nginx.conf \
       --restart=unless-stopped \
       --log-opt max-size=100m --log-opt max-file=10 \
-      -d "$SERVICE_NAME":"$DATEVERSION" || return 1
-    [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || return 1
-    CONTAINERID_NEW=$(docker container ps -a | grep "${name}" | awk '{print $NF}')
-    echo -e 已创建容器: $PINK"$CONTAINERID_NEW"$RES
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-}
-startContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container start "$name" || { echo "启动失败: $name；后续实例未执行" >&2; return 1; }
-    echo 启动容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  docker container ps
+      -d "$SERVICE_NAME:$DATEVERSION" || return 1
+  [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || return 1
 }
 restartContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container restart "$name" || { echo "重启失败: $name；后续实例未执行" >&2; return 1; }
-    echo 重启容器 $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  docker container ps
+  docker container restart "${SERVICE_NAME}-deploy"
 }
 stopContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container stop "$name" || { echo "停止失败: $name；后续实例未执行" >&2; return 1; }
-    echo 停止容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  docker container ps
+  docker container stop "${SERVICE_NAME}-deploy"
 }
 dockerLogs() {
-  if [ $INSTANCES -eq 1 ]; then
-    dockerLogsF $SERVICE_NAME-0
-  else
-    # 存在多个容器时进行选择查看
-    echo -e $GREEN show logs for containers: $RES
-    docker ps -a | grep ${SERVICE_NAME} | awk '{print $1, $2, $(NF-1), $NF}'
-    read -p '请输入容器id或name:' input
-    dockerLogsF $input
-  fi
+  local name="${SERVICE_NAME}-deploy"
+  echo "查看 $name 容器日志"
+  docker logs -f -t --tail=500 "$name"
 }
 rmContainer() {
-  local names name suffix
-  names=$(docker container ls -a --format '{{.Names}}') || return
-  while IFS= read -r name; do
-    [[ "$name" == "$SERVICE_NAME-"* ]] || continue
-    suffix=${name#"$SERVICE_NAME-"}
-    [[ "$suffix" =~ ^[0-9]+$ ]] || continue
+  local name="${SERVICE_NAME}-deploy" names
+  [ -n "$SERVICE_NAME" ] || { echo "未设置服务名称" >&2; return 1; }
+  names=$(docker container ls -a --format '{{.Names}}') || return 1
+  if grep -Fxq -- "$name" <<< "$names"; then
     echo "删除容器: $name"
-    docker container rm -f "$name" || return
-  done <<< "$names"
-  return 0
+    docker container rm -f "$name" || return 1
+  fi
 }
 
 
@@ -451,11 +389,6 @@ current() {
 }
 
 
-dockerLogsF() {
-  echo "查看$1容器日志"
-  # docker logs "$1" -f
-  docker logs -f -t --tail=500 "$1"
-}
 
 
 var() {
@@ -483,8 +416,6 @@ setEnvironmentVariable() {
     OPEN_PORT=$ARRT_VALUE
   elif [ "$ARRT_NAME" == 'ip' ]; then
     IP=$ARRT_VALUE
-  elif [ $ARRT_NAME == 'i' ]; then
-    INSTANCES=$ARRT_VALUE
   else
     echo
     echo -e $RED $ARRT no matches found. $RES
@@ -573,11 +504,11 @@ judgeZip() (
 )
 functionItems() {
   echo
-  echo -e "$GREEN = 0. 部署 $SERVICE_NAME ($INSTANCES)容器 $RES"
-  echo -e "$BLUE = 1. 重启 $SERVICE_NAME ($INSTANCES)容器 $RES"
-  echo -e "$RED = 2. 停止容器（不删除） $SERVICE_NAME ($INSTANCES) $RES"
-  echo -e "$BLUE = 3. 删除该服务的全部实例容器 $SERVICE_NAME ($INSTANCES) $RES"
-  echo -e "$YELLOW = 4. 查看日志 $SERVICE_NAME ($INSTANCES) $RES"
+  echo -e "$GREEN = 0. 部署容器${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$BLUE = 1. 重启容器${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$RED = 2. 停止容器（不删除）${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$BLUE = 3. 删除容器${SERVICE_NAME:+ $SERVICE_NAME} $RES"
+  echo -e "$YELLOW = 4. 查看日志${SERVICE_NAME:+ $SERVICE_NAME} $RES"
   echo -e "$YELLOW = 5. 创建配置文件和目录（已有文件不覆盖） $RES"
   echo
 }
@@ -602,6 +533,11 @@ main() {
   read -p '输入功能编号: (任意键退出)' input
   echo "输入编号:$input"
   echo ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>开始执行!!!"
+  case $input in
+  1|2|3|4)
+    [ -n "$SERVICE_NAME" ] || { echo "未设置服务名称" >&2; return 1; }
+    ;;
+  esac
   case $input in
   0)
     upgrade

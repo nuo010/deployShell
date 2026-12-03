@@ -19,8 +19,6 @@ PYTHON_PATH=""
 APP_ENTRY=""
 #======================================
 
-# 默认实例数
-INSTANCES=1
 # 或者执行脚本时添加 devops 参数即可
 AUTOMATIC=false
 #AUTOMATIC=true
@@ -90,16 +88,6 @@ if [ -z "$SERVICE_NAME" ]; then
   SERVICE_NAME="${APP_ENTRY%.py}"
 fi
 SERVER_ALL_PATH="${bootpath}/${SERVICE_PATH}"
-
-# docker 多实例的情况下删除 日志
-rmPortLogs() {
-  if [ $INSTANCES -gt 1 ]; then
-    echo "多实例,$INSTANCES 删除logs文件!,$logspath/*"
-    rm -rf $logspath/*
-  fi
-}
-
-
 
 # touch Dockerfile
 createDockerfile() {
@@ -179,20 +167,6 @@ deleteServerNameAllImage() {
     docker rmi -f $(docker images --no-trunc | grep "${SERVICE_NAME}" | tail -n +${ReservedDockerImagesNum} | tr -s ' ' | cut -d ' ' -f 3 | cut -d ':' -f 2)
   fi
 }
-# delete old containers
-deleteOldContainer() {
-  OLD_INSTANCES=$(docker container ps -a | grep -i $SERVICE_NAME | wc -l)
-  for ((i = 0; i < $OLD_INSTANCES; i++)); do
-    docker container stop $SERVICE_NAME-$i >>/dev/null 2>&1
-    docker container rm -f $SERVICE_NAME-$i >>/dev/null 2>&1
-  done
-  # rm -rf $bootpath/logs;
-  if docker container ps -a | grep -i $SERVICE_NAME; then
-    echo -e $RED hase $OLD_INSTANCES instances. $RES
-  fi
-  #  docker container ps
-}
-
 # 打包docker镜像
 # 已当前运行脚本的时间为版本号
 buildImage() {
@@ -200,100 +174,40 @@ buildImage() {
   #  docker image ls
 }
 
-# 运行镜像（仅挂载 data，映射端口；镜像名=变量 SERVICE_NAME）
+# 运行镜像（host 网络，挂载 data）
 runImage() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    docker container rm -f $name >>/dev/null 2>&1
-    echo "❌删除容器>>>>>>>>>>>>>>>>>>>>>>: $name"
-  done
-  rmPortLogs
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container rm -f $name >>/dev/null 2>&1
-    echo -e $GREEN"📦创建容器: $name "$RES
-    docker run \
+  local name="${SERVICE_NAME}-deploy"
+  rmContainer -f || return 1
+  echo -e "${GREEN}启动容器: $name $RES"
+  docker run \
       --name "$name" \
       --network host \
       -v "$datapath":/app/data \
       --restart=always \
       --log-opt max-size=100m --log-opt max-file=10 \
-      -d "$SERVICE_NAME":"$DATEVERSION"
-    CONTAINERID_NEW=$(docker container ps -a | grep "${name}" | awk '{print $NF}')
-    echo -e 📦已创建容器: $PINK"$CONTAINERID_NEW"$RES
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
+      -d "$SERVICE_NAME:$DATEVERSION" || return 1
 }
 startContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-
-    docker container start $name >>/dev/null 2>&1
-    echo 启动容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
+  docker container start "${SERVICE_NAME}-deploy"
 }
 restartContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-
-    docker container restart $name >>/dev/null 2>&1
-    echo 重启容器 $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
+  docker container restart "${SERVICE_NAME}-deploy"
 }
 stopContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container stop $name >>/dev/null 2>&1
-    echo 停止容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
+  docker container stop "${SERVICE_NAME}-deploy"
 }
 rmContainer() {
-  for ((i = 0; i < $INSTANCES; i++)); do
-    name=$SERVICE_NAME-$i
-    port=$(($HOST_PORT + $i))
-    docker container rm $name >>/dev/null 2>&1
-    echo 删除容器: $name
-    if [ $i -lt $INSTANCES ]; then
-      sleep 1
-    fi
-  done
-  # docker container ps
-}
-viewContainerLog() {
-  if [ $INSTANCES -eq 1 ]; then
-    showLog $SERVICE_NAME-0
-  else
-    # 存在多个容器时进行选择查看
-    echo -e $GREEN show logs for containers: $RES
-    docker ps -a | grep ${SERVICE_NAME} | awk '{print $1, $2, $(NF-1), $NF}'
-    read -p '请输入容器id或name:' input
-    showLog $input
+  local name="${SERVICE_NAME}-deploy" names
+  [ -n "$SERVICE_NAME" ] || { echo "未设置服务名称" >&2; return 1; }
+  names=$(docker container ls -a --format '{{.Names}}') || return 1
+  if grep -Fxq -- "$name" <<< "$names"; then
+    echo "删除容器: $name"
+    docker container rm "$@" "$name" || return 1
   fi
 }
 showJarAllLog() {
   echo "${bootpath}"/logs/${LOG_FILENAME}
   tail -n 100 "${bootpath}"/logs/${LOG_FILENAME}
-}
-showLog() {
-  docker container logs --tail=300 "$1"
 }
 
 current() {
@@ -301,34 +215,17 @@ current() {
   echo -e "${PINK}当前时间:$(date +'%Y-%m-%d %T')${RES}"
   echo
 }
-dockerRestart() {
-  echo " 重启$SERVICE_NAME容器"
-  docker restart "$SERVICE_NAME"-0
-  echo -e "$RED 重启$SERVICE_NAME-0容器 成功!!!$RES"
-}
 
 dockerLogs() {
-  if [ $INSTANCES -eq 1 ]; then
-    dockerLogsF $SERVICE_NAME-0
-  else
-    # 存在多个容器时进行选择查看
-    echo -e $GREEN show logs for containers: $RES
-    docker ps -a | grep ${SERVICE_NAME} | awk '{print $1, $2, $(NF-1), $NF}'
-    read -p '请输入容器id或name:' input
-    dockerLogsF $input
-  fi
-}
-dockerLogsF() {
-  echo "查看$1容器日志"
-  # docker logs "$1" -f
-  docker logs -f -t --tail=500 "$1"
+  local name="${SERVICE_NAME}-deploy"
+  echo "查看 $name 容器日志"
+  docker logs -f -t --tail=500 "$name"
 }
 
 var() {
   echo IP "$IP"
   echo 服务名称 "$SERVICE_NAME"
   echo 入口脚本 "${bootpath}/${SERVICE_PATH}"
-  echo 实例数量 $INSTANCES
   echo docker 镜像 "$SERVICE_NAME:$DATEVERSION"
   echo -e 宿主机 Python "${GREEN}$PYTHON_PATH${RES}"
   echo -e deploy 版本 "${GREEN}$version${RES}"
@@ -426,11 +323,11 @@ rmBackup() {
 functionItems() {
   echo
   echo -e "$GREEN = 0. 🚀 部署单个 Docker 容器$RES"
-  echo -e "$BLUE = 1. 🔄 重启 $SERVICE_NAME ($INSTANCES) 容器 $RES"
-  echo -e "$BLUE = 2. 🟢 启动容器 $SERVICE_NAME ($INSTANCES) 容器 $RES"
-  echo -e "$RED = 3. 🛑 停止容器 $SERVICE_NAME ($INSTANCES) 容器 $RES"
+  echo -e "$BLUE = 1. 🔄 重启容器 $SERVICE_NAME $RES"
+  echo -e "$BLUE = 2. 🟢 启动容器 $SERVICE_NAME $RES"
+  echo -e "$RED = 3. 🛑 停止容器 $SERVICE_NAME $RES"
   echo -e "$YELLOW = 4. 📝 查看 $SERVICE_NAME 容器日志(-f) $RES"
-  echo -e "$BLUE = 5. ❌ 全部删除容器 $SERVICE_NAME ($INSTANCES) 容器 $RES"
+  echo -e "$BLUE = 5. ❌ 删除容器 $SERVICE_NAME $RES"
   echo -e "$YELLOW = 6. 🧱 创建 Dockerfile/.dockerignore、data、logs、back 目录 $RES"
 #  echo -e "$GREEN = 7. 🟢 后台运行 Python 项目 ${bootpath}/${APP_ENTRY} $RES"
 #  echo -e "$BLUE = 8. 📦 备份代码到 back 目录 $RES"
@@ -442,9 +339,9 @@ upgrade() {
   backpython
   rmBackup
   deleteServerNameAllImage
-  buildImage
+  buildImage || return 1
   echo -e "${GREEN}📦打包镜像成功 ${SERVICE_NAME}${RES}"
-  runImage
+  runImage || return 1
   echo -e "${GREEN} 🚀 运行镜像成功 🚀${RES}"
 }
 runpythons() {
@@ -472,22 +369,22 @@ main() {
     upgrade
     ;;
   1)
-    restartContainer
+    restartContainer || return 1
     echo -e "${GREEN}重启容器${RES}"
     ;;
   2)
-    startContainer
+    startContainer || return 1
     echo -e "${GREEN}启动容器:${SERVICE_NAME}${RES}"
     ;;
   3)
-    stopContainer
+    stopContainer || return 1
     echo -e "${GREEN}停止容器:${SERVICE_NAME}${RES}"
     ;;
   4)
     dockerLogs
     ;;
   5)
-    rmContainer
+    rmContainer || return 1
     echo -e "${GREEN}删除容器:${SERVICE_NAME}${RES}"
     ;;
   6)
